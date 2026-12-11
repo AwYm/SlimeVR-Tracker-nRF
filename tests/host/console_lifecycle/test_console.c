@@ -753,7 +753,9 @@ int main(void)
     receive("radio on\n"); run_worker(); assert(radio_writes == 2 && radio_enabled);
     receive("set 0011223344556677\n"); run_worker();
     assert(pairing_writes == 1 && pairing_address == UINT64_C(0x0011223344556677));
-    receive("set bad\n"); run_worker(); assert(pairing_writes == 1);
+    receive("set 0011223344AaBCdE\n"); run_worker();
+    assert(pairing_writes == 2 && pairing_address == UINT64_C(0x0011223344aabcde));
+    receive("set bad\n"); run_worker(); assert(pairing_writes == 2);
     const char *invalid_arity[] = {
         "shutdown extra\n", "reboot extra\n", "scan extra\n", "pair extra\n",
         "clear extra\n", "clearchannel extra\n", "debug 3 extra\n"
