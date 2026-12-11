@@ -81,8 +81,18 @@ static void connection_request_raw_metadata(uint8_t mask, uint8_t chunk, uint16_
     metadata_token = token;
 }
 static unsigned irq_depth;
+static void (*after_irq_unlock)(void);
 static inline unsigned irq_lock(void) { return irq_depth++; }
-static inline void irq_unlock(unsigned key) { assert(irq_depth == key + 1); irq_depth = key; }
+static inline void irq_unlock(unsigned key)
+{
+    assert(irq_depth == key + 1);
+    irq_depth = key;
+    if (!irq_depth && after_irq_unlock) {
+        void (*callback)(void) = after_irq_unlock;
+        after_irq_unlock = NULL;
+        callback();
+    }
+}
 static unsigned battery_reset_calls;
 static int battery_reset_result;
 static int sys_reset_battery_tracker(void)
@@ -92,7 +102,31 @@ static int sys_reset_battery_tracker(void)
     return battery_reset_result;
 }
 static void receive_control(uint8_t flag);
+static void receive_control_with_sensitivity(uint8_t flag, const float scales[3], uint8_t axis, uint16_t revolutions);
 static void receive_stop(void);
+static unsigned sensitivity_sets;
+static float applied_scales[3];
+static const float replacement_scales[3] = {1.02f, 1.03f, 1.04f};
+static int sensor_calibration_set_sensitivity(const float scales[3])
+{
+    assert(!irq_depth);
+    memcpy(applied_scales, scales, sizeof(applied_scales));
+    ++sensitivity_sets;
+    return 0;
+}
+#if CONFIG_SENSOR_USE_SENS_CALIBRATION
+static unsigned sensitivity_auto_calls;
+static uint8_t applied_axis;
+static uint16_t applied_revolutions;
+static int sensor_request_calibration_sens(uint8_t axis, uint16_t revolutions)
+{
+    assert(!irq_depth);
+    applied_axis = axis;
+    applied_revolutions = revolutions;
+    ++sensitivity_auto_calls;
+    return 0;
+}
+#endif
 static bool inject_stop, replaced_shutdown, batch_active = true;
 static int64_t remote_command_receive_time = 1, now_ms = 1000;
 static uint8_t paired_addr[8];
@@ -250,6 +284,64 @@ static int wom_timeout_set_minutes(uint16_t minutes)
 }
 #include "relay_off.h"
 #include "commands.inc"
+
+static void queue_sensitivity_replacement(void)
+{
+    receive_control_with_sensitivity(ESB_PONG_FLAG_SENS_SET, replacement_scales, 0, 0);
+}
+
+static void test_sensitivity_commands(void)
+{
+    const float initial_scales[3] = {1.01f, 1.02f, 1.03f};
+    receive_control(ESB_PONG_FLAG_RESET_BAT);
+    uint32_t generation = remote_command_generation;
+    receive_control_with_sensitivity(ESB_PONG_FLAG_SENS_SET, initial_scales, 0, 0);
+    receive_control_with_sensitivity(ESB_PONG_FLAG_SENS_AUTO, initial_scales, 1, 7);
+    assert(received_remote_command == ESB_PONG_FLAG_RESET_BAT && remote_command_generation == generation);
+    now_ms += 100;
+    esb_remote_command_process(now_ms);
+    assert(acked_remote_command == ESB_PONG_FLAG_RESET_BAT);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+
+    receive_control_with_sensitivity(ESB_PONG_FLAG_SENS_SET, initial_scales, 0, 0);
+    generation = remote_command_generation;
+    receive_control_with_sensitivity(ESB_PONG_FLAG_SENS_SET, initial_scales, 0, 0);
+    assert(remote_command_generation == generation);
+    now_ms += 99;
+    esb_remote_command_process(now_ms);
+    assert(sensitivity_sets == 0);
+
+    /* A replacement at the first unlock cannot inherit the old command's deadline or its ACK. */
+    now_ms++;
+    after_irq_unlock = queue_sensitivity_replacement;
+    esb_remote_command_process(now_ms);
+    assert(sensitivity_sets == 1 && memcmp(applied_scales, initial_scales, sizeof(applied_scales)) == 0);
+    assert(acked_remote_command == ESB_PONG_FLAG_NORMAL && remote_command_generation == generation + 1);
+    now_ms += 99;
+    esb_remote_command_process(now_ms);
+    assert(sensitivity_sets == 1);
+    now_ms++;
+    esb_remote_command_process(now_ms);
+    assert(sensitivity_sets == 2 && memcmp(applied_scales, replacement_scales, sizeof(applied_scales)) == 0);
+    assert(acked_remote_command == ESB_PONG_FLAG_SENS_SET);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+
+#if CONFIG_SENSOR_USE_SENS_CALIBRATION
+    receive_control_with_sensitivity(ESB_PONG_FLAG_SENS_AUTO, initial_scales, 1, 7);
+    now_ms += 100;
+    esb_remote_command_process(now_ms);
+    assert(sensitivity_auto_calls == 1 && applied_axis == 1 && applied_revolutions == 7);
+    assert(acked_remote_command == ESB_PONG_FLAG_SENS_AUTO);
+    receive_control_with_sensitivity(ESB_PONG_FLAG_SENS_AUTO, initial_scales, 2, 8);
+    assert(acked_remote_command == ESB_PONG_FLAG_NORMAL);
+    now_ms += 100;
+    esb_remote_command_process(now_ms);
+    assert(sensitivity_auto_calls == 2 && applied_axis == 2 && applied_revolutions == 8);
+    assert(acked_remote_command == ESB_PONG_FLAG_SENS_AUTO);
+    receive_control(ESB_PONG_FLAG_NORMAL);
+#endif
+    puts("commands: sensitivity replacements honor pending commands, deadlines, parameter snapshots and ACKs");
+}
 
 static void run_shutdown(unsigned rejected)
 {
@@ -752,6 +844,7 @@ int main(void)
     run_wom_owner();
     assert(esb_get_ping_ack_flag() == ESB_PONG_FLAG_RESET_BAT && battery_reset_calls == 2);
     receive_control(ESB_PONG_FLAG_NORMAL);
+    test_sensitivity_commands();
     test_wom_transactions();
     test_wom_enter();
     return 0;
