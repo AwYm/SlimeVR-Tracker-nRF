@@ -9,6 +9,7 @@
 
 #include "esb_ota_flash.h"
 #include "esb_ota.h"
+#include "watchdog.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/flash.h>
@@ -198,7 +199,12 @@ int esb_ota_flash_prepare_mcuboot_slot(void)
 		return err;
 	}
 
-	err = flash_area_flatten(area, 0, area->fa_size);
+	/* The connection thread runs this from OTA BEGIN. A whole nRF52840 slot is
+	 * over 100 pages at up to 85 ms each, so feed its task watchdog per page. */
+	for (size_t offset = 0; !err && offset < area->fa_size; offset += OTA_FLASH_PAGE_SIZE) {
+		err = flash_area_flatten(area, offset, MIN(OTA_FLASH_PAGE_SIZE, area->fa_size - offset));
+		watchdog_feed(WDT_CHANNEL_CONNECTION);
+	}
 	flash_area_close(area);
 	return err;
 #else
