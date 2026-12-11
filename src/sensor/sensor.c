@@ -2002,21 +2002,28 @@ static void sensor_apply_calibration_frame(void)
 	}
 }
 
+/* Returns the INT pin config, 0 if the watermark write failed. Loop timing
+ * follows the new interval only once the IMU has accepted its watermark. */
 static uint8_t set_update_time_ms(int time_ms)
 {
-	sensor_update_time_ms = time_ms;
 #if IMU_INT_EXISTS
 	float fifo_threshold = (float)time_ms / 1000.0f / sensor_actual_time; // target loop rate
-	sensor_fifo_threshold = MAX(1, (int16_t)fifo_threshold);
-	uint16_t setup_threshold = sensor_fast_first_update_pending ? 1 : sensor_fifo_threshold;
+	int16_t threshold = MAX(1, (int16_t)fifo_threshold);
+	uint16_t setup_threshold = sensor_fast_first_update_pending ? 1 : threshold;
 	LOG_INF(
 		"FIFO THS/WM/WTM: %.2f -> %d%s",
 		(double)fifo_threshold,
-		sensor_fifo_threshold,
-		setup_threshold != sensor_fifo_threshold ? " (startup 1)" : ""
+		threshold,
+		setup_threshold != threshold ? " (startup 1)" : ""
 	);
-	return sensor_imu->setup_DRDY(setup_threshold);
+	uint8_t pin_config = sensor_imu->setup_DRDY(setup_threshold);
+	if (pin_config) {
+		sensor_update_time_ms = time_ms;
+		sensor_fifo_threshold = threshold;
+	}
+	return pin_config;
 #else
+	sensor_update_time_ms = time_ms;
 	return 0;
 #endif
 }
@@ -2890,13 +2897,23 @@ static void feed_accel_sample(
 #if CONFIG_CONNECTION_RAW_COLLECTION
 static void sensor_loop_handle_data_collection(bool *dc_active)
 {
+	/* begin_frame consumes the session start. Keep the metadata owed until it
+	 * is queued: connection waits for this snapshot before sending raw data. */
+	static bool metadata_owed;
 	if (sensor_raw_collection_begin_frame(dc_active)) {
+		metadata_owed = true;
+	}
+	if (!*dc_active) {
+		metadata_owed = false;
+	}
+	if (metadata_owed) {
 		if (sys_interface_resume()) {
 			main_ok = false;
 			set_sensor_fault(SYS_SENSOR_FAULT_OTHER);
 			return;
 		}
 		sensor_send_raw_metadata();
+		metadata_owed = false;
 		LOG_INF("Data collection activated: metadata snapshot queued");
 	}
 }
@@ -3002,22 +3019,35 @@ static void sensor_loop_read_temperature(
 #endif
 }
 
-static void sensor_loop_apply_mode(void)
+/* False if the IMU rejected the new watermark; the caller retries the switch. */
+static bool sensor_loop_apply_mode(void)
 {
+	uint8_t pin_config;
 	switch (sensor_mode) {
 	case SENSOR_SENSOR_MODE_LOW_NOISE:
-		set_update_time_ms(CONFIG_SENSOR_UPDATE_TIME_LOW_NOISE_MS);
+		pin_config = set_update_time_ms(CONFIG_SENSOR_UPDATE_TIME_LOW_NOISE_MS);
 		LOG_INF("Switching sensors to low noise");
 		break;
 	case SENSOR_SENSOR_MODE_LOW_POWER:
-		set_update_time_ms(33);
+		pin_config = set_update_time_ms(33);
 		LOG_INF("Switching sensors to low power");
 		break;
 	case SENSOR_SENSOR_MODE_LOW_POWER_2:
-		set_update_time_ms(100);
+		pin_config = set_update_time_ms(100);
 		LOG_INF("Switching sensors to low power 2");
 		break;
+	default:
+		return true;
 	};
+#if IMU_INT_EXISTS
+	if (!pin_config) {
+		LOG_WRN("FIFO THS/WM/WTM write failed, keeping %d ms update time", sensor_update_time_ms);
+		return false;
+	}
+#else
+	(void)pin_config;
+#endif
+	return true;
 }
 
 static void sensor_loop_acquire(sensor_loop_frame_t *frame)
@@ -3041,6 +3071,7 @@ static void sensor_loop_acquire(sensor_loop_frame_t *frame)
 	}
 
 	// Trigger reconfig on sensor mode change
+	enum sensor_sensor_mode previous_sensor_mode = last_sensor_mode;
 	bool reconfig = last_sensor_mode != sensor_mode;
 	last_sensor_mode = sensor_mode;
 
@@ -3131,7 +3162,9 @@ static void sensor_loop_acquire(sensor_loop_frame_t *frame)
 	{
 		// Apply the next loop's watermark after acquisition; drivers may retain FIFO records.
 		// TODO: causing warnings since packet processing and loop timing still expects previous update_time
-		sensor_loop_apply_mode();
+		if (!sensor_loop_apply_mode()) {
+			last_sensor_mode = previous_sensor_mode; // retry on the next loop
+		}
 	}
 
 	/* Keep the IMU interface enabled across iterations; suspend/resume
