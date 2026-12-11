@@ -960,8 +960,12 @@ void sys_read(uint16_t id, void *data, size_t len)
 		k_mutex_unlock(&sys_storage_lock);
 		return;
 	}
-	if ((size_t)err < len) {
-		LOG_WRN("Short NVS read for ID %d: got %d bytes, expected %zu", id, err, len);
+	if ((size_t)err != len) {
+		/* nvs_read returns the stored length. A record of another size has a
+		 * different layout (e.g. a T-Cal buffer from another temperature range):
+		 * applying its prefix would misplace fields, so treat it as absent. */
+		LOG_WRN("NVS ID %d holds %d bytes, expected %zu: ignored, read data set to zero", id, err, len);
+		memset(data, 0, len);
 	}
 	k_mutex_unlock(&sys_storage_lock);
 }

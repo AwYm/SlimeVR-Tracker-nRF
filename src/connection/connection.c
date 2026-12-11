@@ -526,6 +526,10 @@ void connection_update_sensor_mag(float *m)
 void connection_update_sensor_temp(float temp)
 {
 	// sensor_temp == zero means no data
+	if (!isfinite(temp)) { // failed IMU read; NaN must not reach the uint8_t cast
+		sensor_temp = 0;
+		return;
+	}
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 	if (sensor_get_mag_available() && sensor_get_mag_enabled()) {
 		// temp hack to display fusion mag disturbance detection status

@@ -988,6 +988,7 @@ static void power_thread(void)
 	static bool ota_gpregret_logged = false;
 	int battery_mV = 0;
 	int16_t battery_pptt = -1;
+	bool battery_reading_fault = false; /* SYSTEM_ERROR raised by the boot reading */
 #if !DT_NODE_HAS_STATUS(DT_NODELABEL(pmic_charger), okay)
 	int64_t next_battery_sample_ms = 0;
 	uint8_t last_battery_inputs = 0;
@@ -1113,9 +1114,15 @@ static void power_thread(void)
 			{
 				LOG_ERR("Battery voltage reading is abnormal");
 				set_status(SYS_STATUS_SYSTEM_ERROR, true);
+				battery_reading_fault = true;
 			}
 			set_regulator(SYS_REGULATOR_DCDC); // Switch to DCDC
 			power_init = true;
+		} else if (battery_reading_fault && fresh_battery_sample && battery_pptt >= 0 && !abnormal_reading) {
+			/* A transient boot fault must not latch once readings are valid again. */
+			LOG_INF("Battery voltage reading recovered (%d mV)", battery_mV);
+			set_status(SYS_STATUS_SYSTEM_ERROR, false);
+			battery_reading_fault = false;
 		}
 
 		if ((battery_discharged && !device_plugged) || docked) // TODO: docked may or may not also mean device_plugged due to charging

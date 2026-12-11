@@ -198,12 +198,13 @@ for name in ('sensor_mode', 'sensor_timeout', 'was_ota_suppressed'):
 for name in ('sensor_actual_time', 'sensor_fifo_threshold', 'sensor_fast_first_update_pending', 'sensor_update_time_ms'):
     fixture += re.search(rf'^(?:static )?\w+ {name}[^;]*;', source, re.MULTILINE).group() + '\n'
 fixture += r'''
-static uint16_t watermarks[4];
+static uint16_t watermarks[8];
 static unsigned watermark_writes;
+static bool watermark_write_fails;
 static uint8_t fake_setup_drdy(uint16_t threshold) {
     assert(watermark_writes < sizeof(watermarks)/sizeof(watermarks[0]));
     watermarks[watermark_writes++] = threshold;
-    return 3;
+    return watermark_write_fails ? 0 : 3;
 }
 static const struct { uint8_t (*setup_DRDY)(uint16_t); } imu = {fake_setup_drdy}, *sensor_imu = &imu;
 '''
@@ -228,6 +229,16 @@ static void watermark_contracts(void) {
     sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
     sensor_loop_apply_mode();
     assert(sensor_update_time_ms == 13 && watermark_writes == 4 && watermarks[3] == 6);
+    /* A rejected watermark keeps the old timing so the caller can retry. */
+    watermark_write_fails = true;
+    sensor_mode = SENSOR_SENSOR_MODE_LOW_POWER;
+    assert(!sensor_loop_apply_mode());
+    assert(sensor_update_time_ms == 13 && sensor_fifo_threshold == 6 && watermark_writes == 5);
+    watermark_write_fails = false;
+    assert(sensor_loop_apply_mode());
+    assert(sensor_update_time_ms == 33 && sensor_fifo_threshold == 16 && watermarks[5] == 16);
+    sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
+    assert(sensor_loop_apply_mode() && sensor_update_time_ms == 13);
 }
 '''
 fixture += 'static int64_t wom_timeout_get_delay_ms(void) { return CONFIG_ACTIVE_TIMEOUT_DELAY; }\n'
