@@ -92,6 +92,12 @@ static void test_icm(const struct icm_case *d)
 	assert(host_bus_register(d->watermark) == 0xAB);
 	assert(host_bus_register(d->watermark + 1) == 0x0F);
 	assert(host_bus_register(d->source) == 0x04);
+	/* A failed watermark or interrupt-routing write must not report a usable pin. */
+	host_bus_fail_next_burst_write();
+	assert(d->drdy(0xFAB) == 0);
+	host_bus_fail_transaction(host_bus_transaction_count() + 1);
+	assert(d->drdy(0xFAB) == 0);
+	host_bus_fail_transaction(0);
 
 	/* Large hardware counts are clamped before multiplication/narrowing. */
 	uint8_t guarded[44];
