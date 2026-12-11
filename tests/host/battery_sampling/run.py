@@ -99,8 +99,11 @@ private_off += "\n" + function(power, "sys_battery_dock_system_off")
 private_off += "\n" + function(power, "power_service_requests")
 iteration = 'static void power_iteration(void) {\n' + power[start:end] + '\n}'
 main_source = (ROOT / "src/main.c").read_text()
-boot_start = main_source.index("\n#if USER_SHUTDOWN_ENABLED\n")
-boot_end = main_source.index("\n\tif (!booting_from_shutdown)", boot_start)
+# The boot shutdown policy is the USER_SHUTDOWN_ENABLED block that calls
+# sys_user_shutdown(); it ends before the reset mode is applied.
+boot_call = main_source.index("sys_user_shutdown();")
+boot_start = main_source.rindex("\n#if USER_SHUTDOWN_ENABLED\n", 0, boot_call)
+boot_end = main_source.index("\n\tsys_reset_mode(reset_mode);", boot_call)
 boot_policy = "static void boot_shutdown_check(void) {\n" + main_source[boot_start:boot_end] + "\n}"
 
 with tempfile.TemporaryDirectory(prefix='tracker-battery-sampling-') as directory:

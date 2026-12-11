@@ -51,6 +51,7 @@ static void k_mutex_unlock(int *lock) { assert(lock_depth > 0); lock_depth--; }
 static bool esb_initialized, own_pong_seen, channel_search, channel_wait_normal, layout_confirm_seen;
 static bool receiver_heard_seen, control_seen, relayed_confirm_seen, layout_stale, own_trailer_valid;
 static uint8_t control_member_history;
+static uint32_t control_acquisition_backoff_ms;
 static atomic_t channel_found, channel_heard, channel_redirect_pending;
 static bool ping_pending, pair_provisional, pair_ack_pending, pairing_search_active;
 static bool channel_confirm_capable, channel_confirmed, channel_legacy_peer, ping_channel_confirm_sent;
@@ -194,6 +195,7 @@ static void test_initialization(void)
             own_pong_seen = layout_confirm_seen = receiver_heard_seen = true;
             control_seen = relayed_confirm_seen = layout_stale = own_trailer_valid = true;
             control_member_history = 1;
+            control_acquisition_backoff_ms = 160;
             private_profile = private_stage = private_grant = true;
 #if defined(CONFIG_TDMA_DIAGNOSTICS) || defined(CONFIG_CONNECTION_RELAY)
             unsigned prior_teardowns = capture_teardowns;
@@ -212,6 +214,7 @@ static void test_initialization(void)
             assert(!esb_initialized && !driver_live && !lock_depth && !raw_rx_blocked_depth && !irq_depth);
             assert(!own_pong_seen && !layout_confirm_seen && !receiver_heard_seen && !control_seen);
             assert(!relayed_confirm_seen && !layout_stale && !own_trailer_valid && !control_member_history);
+            assert(control_acquisition_backoff_ms == 0);
             assert(!private_profile && !private_stage && !private_grant);
             assert(storage.rf_channel == (retained_channel ? 42 : ESB_RF_CHANNEL_DEFAULT));
 #if defined(CONFIG_TDMA_DIAGNOSTICS) || defined(CONFIG_CONNECTION_RELAY)

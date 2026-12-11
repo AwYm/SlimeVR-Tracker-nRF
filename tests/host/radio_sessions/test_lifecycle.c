@@ -25,6 +25,7 @@ static bool esb_relay_profile_lost(void) { return false; }
 static void tdma_profile_drop(void) {}
 static bool tdma_stream_next(uint32_t *t,bool *b) { (void)t;(void)b;return false; }
 static bool esb_relay_control_window(uint32_t t) { (void)t;return false; }
+static uint32_t esb_relay_acquisition_sleep_ms(bool c) { (void)c;return 1; }
 static bool tdma_wait_network_tick(uint32_t t) { (void)t;return true; }
 static bool tdma_layout_get(struct tdma_layout *l) { (void)l;return false; }
 

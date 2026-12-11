@@ -287,10 +287,6 @@ static uint64_t k_uptime_get(void)
 {
 	return virtual_us / 1000;
 }
-static uint32_t k_uptime_get_32(void)
-{
-	return k_uptime_get();
-}
 static uint32_t sys_get_be32(const uint8_t *p)
 {
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
