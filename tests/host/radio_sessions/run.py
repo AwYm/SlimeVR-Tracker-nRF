@@ -118,21 +118,24 @@ registry = block(esb, r"^static const struct esb_remote_cmd esb_remote_cmds\[\] 
 actual_handlers = ("esb_remote_cmd_shutdown", "esb_remote_cmd_data_collect_refuse_private",
                    "esb_remote_cmd_data_collect_on", "esb_remote_cmd_data_collect_batch_on", "esb_remote_cmd_data_collect_batch_off", "esb_remote_cmd_tcal_heated_start", "esb_remote_cmd_set_channel", "esb_remote_cmd_ota_query_info", "esb_remote_cmd_ota_abort", "esb_remote_cmd_ota_suppress")
 actual_handlers += ("esb_remote_cmd_reset_bat", "esb_remote_cmd_tdma_on", "esb_remote_cmd_tdma_off")
+actual_handlers += ("esb_remote_cmd_sens_set", "esb_remote_cmd_sens_auto")
 for name in actual_handlers:
     commands.append(function(esb, name))
 for name in sorted(set(re.findall(r", (esb_remote_cmd_\w+)\}", registry)) - set(actual_handlers)):
     commands.append(f"static void {name}(void) {{ }}")
 commands.append(function((SRC / "system/system.c").read_text(), "sys_command_shutdown"))
 commands.insert(0, function((SRC / "system/system.c").read_text(), "sys_command_shutdown_request"))
-commands += [registry, function(esb, "esb_remote_command_execute"),
+commands += [registry, function(esb, "esb_remote_command_execute"), function(esb, "esb_remote_command_process"),
              function(esb, "esb_ping_timeout"), function(esb, "esb_thread")]
 # Exercise the production control-admission tail after PONG validation.
 start = pong.index("\t\tif (pong_flags == ESB_PONG_FLAG_WOM_CONTROL)")
 end = pong.rindex("\n\t}")
-commands.append("static void receive_control(uint8_t pong_flags) {\n"
+commands.append("static void receive_control_with_sensitivity(uint8_t pong_flags, const float pong_sens_data[3],\n"
+                + "    uint8_t pong_sens_auto_axis, uint16_t pong_sens_auto_revolutions) {\n"
                 + "const struct esb_payload *payload = &rx_payload;\n"
-                + "float pong_sens_data[3] = {0}; uint8_t pong_sens_auto_axis = 0; uint16_t pong_sens_auto_revolutions = 0;\n"
                 + pong[start:end] + "\n}")
+commands.append("static void receive_control(uint8_t flag) {\n"
+                + "    receive_control_with_sensitivity(flag, (const float[3]){0}, 0, 0);\n}")
 commands.append("static void receive_stop(void) { receive_control(ESB_PONG_FLAG_DATA_COLLECT_BATCH_OFF); }")
 commands.append(re.search(r"^static uint32_t g_last_rx_raw_ticks = [^;]+;", esb, re.MULTILINE).group(0))
 restart_tick_start = pong.index("\t\tuint32_t ping_rx_ticks =")
@@ -316,6 +319,8 @@ int main(void) {
             command.append("-Wno-unused-variable")  # Partial production state extraction.
         if name == "pairing":
             command.append("-DCONFIG_CONNECTION_OVER_HID=1")
+        if name == "commands":
+            command.append("-DCONFIG_SENSOR_USE_SENS_CALIBRATION=1")
         subprocess.run(command, check=True)
         subprocess.run([str(binary)] + (["--pairing"] if name == "pairing" else []), check=True)
         if name == "commands":

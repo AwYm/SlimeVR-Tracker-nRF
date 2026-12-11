@@ -2330,13 +2330,13 @@ static void esb_receive_pong(const struct esb_payload *payload)
 #endif
 			bool channel_changed = pong_flags == ESB_PONG_FLAG_SET_CHANNEL
 				&& sys_get_be32(&payload->data[8]) != received_channel_value;
-			/* Like the channel, new sensitivity parameters are a new request
-			 * even when the flag is unchanged. */
-			bool sens_changed = (pong_flags == ESB_PONG_FLAG_SENS_SET
-				&& memcmp(pong_sens_data, received_sens_data, sizeof(received_sens_data)) != 0)
-				|| (pong_flags == ESB_PONG_FLAG_SENS_AUTO
-				&& (pong_sens_auto_axis != received_sens_auto_axis
-				    || pong_sens_auto_revolutions != received_sens_auto_revolutions));
+			/* New sensitivity parameters can replace an instance of the same command. */
+			bool sens_changed = pong_flags == received_remote_command
+				&& ((pong_flags == ESB_PONG_FLAG_SENS_SET
+				     && memcmp(pong_sens_data, received_sens_data, sizeof(received_sens_data)) != 0)
+				    || (pong_flags == ESB_PONG_FLAG_SENS_AUTO
+					&& (pong_sens_auto_axis != received_sens_auto_axis
+					    || pong_sens_auto_revolutions != received_sens_auto_revolutions)));
 			if (received_remote_command == ESB_PONG_FLAG_NORMAL
 			    || test_rate_changed || channel_changed || sens_changed
 #if CONFIG_CONNECTION_RAW_COLLECTION
@@ -4795,6 +4795,84 @@ int64_t esb_get_sync_age_ms(void)
 	return esb_get_network_clock(&clock) ? clock.sync_age_ms : -1;
 }
 
+static void esb_remote_command_process(int64_t now)
+{
+	/* Admit and snapshot one command generation while the RX ISR is excluded. */
+	unsigned key = irq_lock();
+	uint8_t command = received_remote_command;
+	bool pending = (channel_confirmed || channel_legacy_peer) && !atomic_get(&channel_redirect_pending)
+		&& command != ESB_PONG_FLAG_NORMAL
+#if CONFIG_CONNECTION_RAW_COLLECTION
+		&& command != ESB_PONG_FLAG_DATA_COLLECT_METADATA
+#endif
+		&& !(remote_command_rejected && (command == ESB_PONG_FLAG_RESET_BAT
+		    || !esb_remote_command_supported(command)))
+		&& remote_command_receive_time > 0;
+	if (pending) {
+		if (command == ESB_PONG_FLAG_TEST_MODE_ON) {
+			pending = acked_remote_command != command || received_test_rate_tps != acked_test_rate_tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
+		} else if (command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
+			pending = acked_remote_command != command || received_batch_rate_hz != acked_batch_rate_hz;
+#endif
+		} else {
+			pending = acked_remote_command != command;
+		}
+	}
+	bool ota_command = command >= ESB_PONG_FLAG_OTA_QUERY_INFO && command <= ESB_PONG_FLAG_OTA_UNSUPPRESS;
+	if (!pending || (!ota_command && now - remote_command_receive_time < 100)) {
+		irq_unlock(key);
+		return;
+	}
+
+	uint32_t generation = remote_command_generation;
+	executing_shutdown_generation = generation;
+	switch (command) {
+	case ESB_PONG_FLAG_TEST_MODE_ON:
+		executing_test_rate_tps = received_test_rate_tps;
+		break;
+#if CONFIG_CONNECTION_RAW_COLLECTION
+	case ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON:
+		executing_batch_rate_hz = received_batch_rate_hz;
+		break;
+#endif
+	case ESB_PONG_FLAG_SET_CHANNEL:
+		executing_channel_value = received_channel_value;
+		break;
+	case ESB_PONG_FLAG_SENS_SET:
+		memcpy(executing_sens_data, received_sens_data, sizeof(executing_sens_data));
+		break;
+	case ESB_PONG_FLAG_SENS_AUTO:
+		executing_sens_auto_axis = received_sens_auto_axis;
+		executing_sens_auto_revolutions = received_sens_auto_revolutions;
+		break;
+	}
+	irq_unlock(key);
+
+	int err = esb_remote_command_execute(command);
+	key = irq_lock();
+	if (generation == remote_command_generation) {
+		/* A refused collection start or TDMA off is final for this request.
+		 * The echo confirms delivery and carries the actual batch rate. */
+		bool consumed = err == 0 || (err == -EBUSY
+			&& (command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
+			    || command == ESB_PONG_FLAG_DATA_COLLECT_ON
+			    || command == ESB_PONG_FLAG_TDMA_OFF));
+		remote_command_rejected = !consumed;
+		if (consumed) {
+			acked_remote_command = command;
+			if (command == ESB_PONG_FLAG_TEST_MODE_ON) {
+				acked_test_rate_tps = executing_test_rate_tps;
+#if CONFIG_CONNECTION_RAW_COLLECTION
+			} else if (command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
+				acked_batch_rate_hz = executing_batch_rate_hz;
+#endif
+			}
+		}
+	}
+	irq_unlock(key);
+}
+
 static void esb_thread(void)
 {
 #if CONFIG_CONNECTION_OVER_HID
@@ -4881,72 +4959,7 @@ static void esb_thread(void)
 		int64_t now_idle = k_uptime_get();
 		esb_wom_process();
 
-		/* Written by the RX ISR; a 64-bit load is not atomic on Cortex-M. */
-		unsigned receive_time_key = irq_lock();
-		int64_t command_receive_time = remote_command_receive_time;
-		irq_unlock(receive_time_key);
-
-		bool command_pending = (channel_confirmed || channel_legacy_peer) && !atomic_get(&channel_redirect_pending)
-			&& received_remote_command != ESB_PONG_FLAG_NORMAL
-#if CONFIG_CONNECTION_RAW_COLLECTION
-			&& received_remote_command != ESB_PONG_FLAG_DATA_COLLECT_METADATA
-#endif
-			&& !(remote_command_rejected && (received_remote_command == ESB_PONG_FLAG_RESET_BAT
-				|| !esb_remote_command_supported(received_remote_command)))
-			&& command_receive_time > 0;
-		if (command_pending) {
-			if (received_remote_command == ESB_PONG_FLAG_TEST_MODE_ON) {
-				command_pending = acked_remote_command != ESB_PONG_FLAG_TEST_MODE_ON
-					|| received_test_rate_tps != acked_test_rate_tps;
-#if CONFIG_CONNECTION_RAW_COLLECTION
-			} else if (received_remote_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) {
-				command_pending = acked_remote_command != ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
-					|| received_batch_rate_hz != acked_batch_rate_hz;
-#endif
-			} else {
-				command_pending = received_remote_command != acked_remote_command;
-			}
-		}
-		if (command_pending) {
-			bool is_ota_cmd = received_remote_command >= ESB_PONG_FLAG_OTA_QUERY_INFO
-				&& received_remote_command <= ESB_PONG_FLAG_OTA_UNSUPPRESS;
-			if (is_ota_cmd || now_idle - command_receive_time >= 100) {
-				unsigned key = irq_lock();
-				uint8_t executing_command = received_remote_command;
-				uint32_t executing_generation = remote_command_generation;
-				executing_shutdown_generation = executing_generation;
-				if (executing_command == ESB_PONG_FLAG_TEST_MODE_ON) executing_test_rate_tps = received_test_rate_tps;
-#if CONFIG_CONNECTION_RAW_COLLECTION
-				else if (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) executing_batch_rate_hz = received_batch_rate_hz;
-#endif
-				else if (executing_command == ESB_PONG_FLAG_SET_CHANNEL) executing_channel_value = received_channel_value;
-				else if (executing_command == ESB_PONG_FLAG_SENS_SET) memcpy(executing_sens_data, received_sens_data, sizeof(executing_sens_data));
-				else if (executing_command == ESB_PONG_FLAG_SENS_AUTO) {
-					executing_sens_auto_axis = received_sens_auto_axis;
-					executing_sens_auto_revolutions = received_sens_auto_revolutions;
-				}
-				irq_unlock(key);
-				int err = esb_remote_command_execute(executing_command);
-				key = irq_lock();
-				if (executing_generation == remote_command_generation) {
-					/* A refused collection start or TDMA off is final for this request.
-					 * The echo confirms delivery and carries the actual batch rate. */
-					bool consumed = err == 0 || (err == -EBUSY
-						&& (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON
-						    || executing_command == ESB_PONG_FLAG_DATA_COLLECT_ON
-						    || executing_command == ESB_PONG_FLAG_TDMA_OFF));
-					remote_command_rejected = !consumed;
-					if (consumed) {
-						acked_remote_command = executing_command;
-						if (executing_command == ESB_PONG_FLAG_TEST_MODE_ON) acked_test_rate_tps = executing_test_rate_tps;
-#if CONFIG_CONNECTION_RAW_COLLECTION
-						else if (executing_command == ESB_PONG_FLAG_DATA_COLLECT_BATCH_ON) acked_batch_rate_hz = executing_batch_rate_hz;
-#endif
-					}
-				}
-				irq_unlock(key);
-			}
-		}
+		esb_remote_command_process(now_idle);
 
 		esb_ping_timeout(now_idle);
 
