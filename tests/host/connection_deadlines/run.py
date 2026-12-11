@@ -557,7 +557,7 @@ case = sys.argv[1] if len(sys.argv) > 1 else "all"
 with tempfile.TemporaryDirectory(prefix="slimenrf-deadline-smoke-") as directory:
     temp = Path(directory)
     source = temp / "deadline.c"
-    source.write_text(('#include "' + str(root / "src/connection/relay_protocol.h") + '"\n') + "\nstatic bool esb_layout_granted(void) { return true; } static bool esb_relay_granted_at(uint32_t tick) { (void)tick; return true; }\n" + "\n\n".join(parts))
+    source.write_text(('#include "' + str(root / "src/connection/relay_protocol.h") + '"\n') + "\nstatic bool esb_layout_granted(void) { return true; } static bool esb_relay_granted_at(uint32_t tick) { (void)tick; return true; } static void relay_wake(void) {}\n" + "\n\n".join(parts))
     binary = temp / "deadline"
     subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
         "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
