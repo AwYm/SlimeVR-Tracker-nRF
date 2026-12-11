@@ -23,6 +23,7 @@ uint8_t host_bus_write_reg(size_t index);
 uint8_t host_bus_write_value(size_t index);
 uint8_t host_bus_write_bank(size_t index);
 void host_bus_fail_transaction(size_t transaction);
+void host_bus_fail_next_burst_write(void);
 size_t host_bus_transaction_count(void);
 void host_bus_icm_banked(bool applied_on_failure);
 uint8_t host_bus_current_bank(void);
@@ -427,6 +428,14 @@ static void test_lsm_gyro_sleep(const sensor_imu_t *imu, uint8_t ctrl2, uint8_t 
 	assert(imu->setup_DRDY(0x123) == (NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW));
 	assert(host_bus_register(LSM6DSV_COUNTER_BDR_REG1) == 0x21);
 	assert(host_bus_register(LSM6DSV_INT1_CTRL) == 0x40);
+
+	host_bus_set_register(LSM6DSV_INT1_CTRL, 0);
+	host_bus_fail_next_burst_write();
+	assert(imu->setup_DRDY(0x124) == 0);
+	assert(host_bus_register(LSM6DSV_INT1_CTRL) == 0);
+	host_bus_fail_transaction(host_bus_transaction_count() + 1);
+	assert(imu->setup_DRDY(0x124) == 0);
+	assert(imu->setup_DRDY(0x124) == (NRF_GPIO_PIN_PULLUP << 4 | NRF_GPIO_PIN_SENSE_LOW));
 }
 
 int main(int argc, char **argv)

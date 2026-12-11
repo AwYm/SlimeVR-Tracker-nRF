@@ -23,6 +23,7 @@ static size_t fail_transaction;
 static bool icm_banked, fail_write_applied;
 static uint8_t icm_bank;
 static int fail_read_reg = -1;
+static bool fail_next_burst_write;
 static size_t interval_bytes;
 static uint8_t fifo_count_reg;
 static bool fifo_count_is_bytes;
@@ -62,6 +63,7 @@ void sensor_gyro_report_discontinuity(void) { gyro_discontinuities++; }
 unsigned host_bus_gyro_discontinuities(void) { return gyro_discontinuities; }
 
 void host_bus_fail_read(int reg) { fail_read_reg = reg; }
+void host_bus_fail_next_burst_write(void) { fail_next_burst_write = true; }
 size_t host_bus_interval_bytes(void) { return interval_bytes; }
 void host_bus_fifo(uint8_t reg, bool bytes) { fifo_count_reg = reg; fifo_count_is_bytes = bytes; }
 uint8_t host_bus_register(uint8_t reg) { return registers[reg]; }
@@ -74,6 +76,7 @@ void host_bus_reset(void)
 	icm_banked = fail_write_applied = false;
 	icm_bank = 0;
 	fail_read_reg = -1;
+	fail_next_burst_write = false;
 	interval_bytes = 0;
 	gyro_discontinuities = 0;
 	dsm_fifo_enabled = false;
@@ -184,6 +187,10 @@ int ssi_burst_read_dummy(enum sensor_interface_dev dev, uint8_t reg, uint8_t dum
 int ssi_burst_write(enum sensor_interface_dev dev, uint8_t reg, const uint8_t *buf, uint32_t len)
 {
 	(void)dev;
+	if (fail_next_burst_write) {
+		fail_next_burst_write = false;
+		return -1;
+	}
 	for (uint32_t i = 0; i < len; ++i) registers[(uint8_t)(reg + i)] = buf[i];
 	return 0;
 }
