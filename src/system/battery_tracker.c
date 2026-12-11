@@ -378,7 +378,11 @@ static void update_curve(void)
 	memset(curve, 0, sizeof(curve));
 
 	int32_t lo_cal = (first_valid > 0) ? default_battery_pptt_curve[first_valid - 1] : 0;
-	int32_t hi_cal = (last_valid < 17) ? default_battery_pptt_curve[last_valid] : 10000;
+	/* Interval i ends at curve point i. No point exists past 90%, where
+	 * apply_curve() pins the 95% boundary to 9500 (interval 19, 95-100%,
+	 * is never recorded), so the learned range must end there too. */
+	int32_t hi_cal = (last_valid < (int32_t)ARRAY_SIZE(default_battery_pptt_curve))
+		? default_battery_pptt_curve[last_valid] : (last_valid + 1) * 500;
 	int32_t cal_span = hi_cal - lo_cal;
 
 	if (cal_span <= 0)

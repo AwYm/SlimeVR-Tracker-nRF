@@ -450,6 +450,23 @@ int main(int argc, char **argv)
             sys_update_battery_tracker(5677, false);
             assert(retained->min_battery_pptt == 5677 && retained->battery_runtime_sum == 0);
         }
+    } else if (!strcmp(argv[1], "curve_top")) {
+        /* A discharge matching the default curve through the 90-95% interval
+         * must learn that curve unchanged and stay monotonic at the top. */
+        static const int16_t def[18] = {500, 1000, 1700, 2500, 4000, 5400, 5800, 6200, 6600,
+                                        6900, 7300, 7600, 7900, 8200, 8500, 8700, 9000, 9200};
+        for (unsigned i = 0; i < 19; i++) {
+            int span = (i < 18 ? def[i] : 9500) - (i ? def[i - 1] : 0);
+            seed(i, (uint64_t)span * 1000);
+        }
+        update_curve();
+        assert(!memcmp(retained->battery_pptt_curve, def, sizeof(def)));
+        int16_t previous = -1;
+        for (int16_t raw = 0; raw <= 10000; raw += 50) {
+            int16_t calibrated = sys_get_calibrated_battery_pptt(raw);
+            assert(calibrated >= previous);
+            previous = calibrated;
+        }
     } else if (!strcmp(argv[1], "curve") || !strcmp(argv[1], "curve_failure")) {
         seed(0, 300000);
         seed(1, 900000);
