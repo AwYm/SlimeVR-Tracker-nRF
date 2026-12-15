@@ -209,11 +209,39 @@ static uint8_t fake_setup_drdy(uint16_t threshold) {
 }
 static const struct { uint8_t (*setup_DRDY)(uint16_t); } imu = {fake_setup_drdy}, *sensor_imu = &imu;
 '''
+fixture += r'''
+#define NRF_GPIO_PIN_PULLUP 3
+#define NRF_GPIO_PIN_PULLDOWN 1
+#define NRF_GPIO_PIN_SENSE_LOW 3
+#define NRF_GPIO_PIN_SENSE_HIGH 2
+#define GPIO_INPUT 1
+#define GPIO_PULL_UP 2
+#define GPIO_PULL_DOWN 4
+#define GPIO_INT_EDGE_FALLING 8
+#define GPIO_INT_EDGE_RISING 16
+struct gpio_callback { int unused; };
+static int gpio_failure, callback_adds;
+#define gpio_pin_configure_dt(pin, flags) (assert((flags)==3), gpio_failure==1 ? -EIO : 0)
+#define gpio_init_callback(cb, fn, mask) ((void)(cb))
+#define gpio_add_callback(port, cb) (callback_adds++, gpio_failure==2 ? -ENOMEM : 0)
+#define gpio_pin_interrupt_configure_dt(pin, flags) (assert((flags)==8), gpio_failure==3 ? -ENOTSUP : 0)
+'''
+fixture += function('sensor_setup_interrupt') + '\n'
 fixture += function('set_update_time_ms') + '\n' + function('sensor_loop_apply_mode') + '\n'
 fixture += 'static uint8_t init_watermark(void) {\n' + watermark_init + '\nreturn pin_config;\n}\n'
 fixture += 'static void restore_watermark(sensor_loop_frame_t *frame) {\n' + watermark_restore + '\n}\n'
 fixture += r'''
 static void watermark_contracts(void) {
+    assert(sensor_setup_interrupt(0) == -EINVAL);
+    gpio_failure = 1;
+    assert(sensor_setup_interrupt(0x33) == -EIO && callback_adds == 0);
+    gpio_failure = 2;
+    assert(sensor_setup_interrupt(0x33) == -ENOMEM);
+    gpio_failure = 3;
+    assert(sensor_setup_interrupt(0x33) == -ENOTSUP && callback_adds == 2);
+    gpio_failure = 0;
+    assert(sensor_setup_interrupt(0x33) == 0 && callback_adds == 2);
+    assert(sensor_setup_interrupt(0x33) == 0 && callback_adds == 2);
     sensor_actual_time = .002f;
     assert(sensor_update_time_ms == 13);
     assert(init_watermark() == 3 && watermark_writes == 1 && watermarks[0] == 1);
@@ -624,6 +652,13 @@ static bool connection_get_ota_suppressed(void) {return suppressed;}
 static void sensor_tcal_heated_set_ready(bool ready) {core_ready=ready;}
 static int sensor_tcal_heated_abort(int reason) {(void)reason; core_ready=false; return off_error;}
 '''
+temperature_fixture += r'''
+static uint8_t sensor_temp;
+static bool sensor_get_mag_available(void) {return false;}
+static bool sensor_get_mag_enabled(void) {return false;}
+static bool sensor_fusion_get_mag_dist_detected(void) {return false;}
+'''
+temperature_fixture += function('connection_update_sensor_temp', (ROOT / 'src/connection/connection.c').read_text())
 temperature_fixture += observation + '\n'
 temperature_fixture += source[source.index('static struct k_spinlock temperature_observation_lock;'):
                               source.index('int sensor_get_imu_temperature_observation(')]
@@ -632,6 +667,13 @@ for name in ('sensor_get_imu_temperature_observation', 'sensor_temperature_inval
     temperature_fixture += function(name) + '\n'
 temperature_fixture += r'''
 int main(void) {
+    volatile float readings[] = {NAN, INFINITY, -INFINITY};
+    for (unsigned i=0; i<3; ++i) {
+        connection_update_sensor_temp(25.0f);
+        assert(sensor_temp==128);
+        connection_update_sensor_temp(readings[i]);
+        assert(sensor_temp==0);
+    }
     struct sensor_temperature_observation sample={0};
     assert(sensor_get_imu_temperature_observation(NULL,2000)==-EINVAL);
     assert(sensor_get_imu_temperature_observation(&sample,-1)==-EINVAL);

@@ -2057,7 +2057,34 @@ static void sensor_interrupt_handler(const struct device *dev, struct gpio_callb
 	k_sem_give(&sensor_int_sem);
 }
 
-static struct gpio_callback sensor_cb_data;
+#if IMU_INT_EXISTS
+static int sensor_setup_interrupt(uint8_t pin_config)
+{
+	static struct gpio_callback sensor_cb_data;
+	static bool registered;
+	uint32_t pull = pin_config >> 4;
+	uint32_t sense = pin_config & 0xF;
+	uint32_t pull_flags = pull == NRF_GPIO_PIN_PULLDOWN ? GPIO_PULL_DOWN :
+	                      pull == NRF_GPIO_PIN_PULLUP ? GPIO_PULL_UP : 0;
+	if (sense != NRF_GPIO_PIN_SENSE_LOW && sense != NRF_GPIO_PIN_SENSE_HIGH)
+		return -EINVAL;
+	int err = gpio_pin_configure_dt(&int0, GPIO_INPUT | pull_flags);
+	if (err)
+		return err;
+
+	/* The callback belongs to the board pin and survives sensor rescans.
+	 * Never reinitialize a node already linked into the driver's list. */
+	if (!registered) {
+		gpio_init_callback(&sensor_cb_data, sensor_interrupt_handler, BIT(int0.pin));
+		err = gpio_add_callback(int0.port, &sensor_cb_data);
+		if (err)
+			return err;
+		registered = true;
+	}
+	return gpio_pin_interrupt_configure_dt(&int0,
+		sense == NRF_GPIO_PIN_SENSE_LOW ? GPIO_INT_EDGE_FALLING : GPIO_INT_EDGE_RISING);
+}
+#endif
 
 enum sensor_sensor_mode {
 	//	SENSOR_SENSOR_MODE_OFF,
@@ -2411,14 +2438,11 @@ static int sensor_init(void)
 
 		LOG_INF("FIFO THS/WM/WTM GPIO " NRF_ABS_PIN_LOG_FMT ", config: %u", NRF_ABS_PIN_LOG_ARGS(int0_abs), pin_config);
 	}
-	uint32_t pull_flags = ((pin_config >> 4) == NRF_GPIO_PIN_PULLDOWN ? GPIO_PULL_DOWN : 0)
-						| ((pin_config >> 4) == NRF_GPIO_PIN_PULLUP ? GPIO_PULL_UP : 0);
-	gpio_pin_configure_dt(&int0, GPIO_INPUT | pull_flags);
-	uint32_t int_flags = ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_LOW ? GPIO_INT_EDGE_FALLING : 0)
-					   | ((pin_config & 0xF) == NRF_GPIO_PIN_SENSE_HIGH ? GPIO_INT_EDGE_RISING : 0);
-	gpio_pin_interrupt_configure_dt(&int0, int_flags);
-	gpio_init_callback(&sensor_cb_data, sensor_interrupt_handler, BIT(int0.pin));
-	gpio_add_callback(int0.port, &sensor_cb_data);
+	err = sensor_setup_interrupt(pin_config);
+	if (err) {
+		LOG_ERR("FIFO interrupt setup failed: %d", err);
+		return err;
+	}
 #else
 	LOG_WRN("IMU FIFO THS/WM/WTM GPIO does not exist");
 	LOG_WRN("IMU FIFO THS/WM/WTM not available");

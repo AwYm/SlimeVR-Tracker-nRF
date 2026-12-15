@@ -528,7 +528,7 @@ void connection_update_sensor_mag(float *m)
 void connection_update_sensor_temp(float temp)
 {
 	// sensor_temp == zero means no data
-	if (!isfinite(temp)) { // failed IMU read; NaN must not reach the uint8_t cast
+	if (!v_finite(&temp, 1)) { // failed IMU read; NaN must not reach the uint8_t cast
 		sensor_temp = 0;
 		return;
 	}
