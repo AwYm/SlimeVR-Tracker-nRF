@@ -3096,14 +3096,14 @@ static void sensor_loop_acquire(sensor_loop_frame_t *frame)
 	}
 #if IMU_INT_EXISTS
 	if (sensor_fast_first_update_pending && frame->packets > 0) {
-		sensor_fast_first_update_pending = false;
-		if (sensor_fifo_threshold > 1) {
-			uint8_t restored_pin_config = sensor_imu->setup_DRDY(sensor_fifo_threshold);
-			if (!restored_pin_config) {
-				LOG_WRN("Failed to restore FIFO THS/WM/WTM to %d", sensor_fifo_threshold);
-			} else {
-				LOG_INF("Restored FIFO THS/WM/WTM to %d", sensor_fifo_threshold);
-			}
+		if (sensor_fifo_threshold <= 1) {
+			sensor_fast_first_update_pending = false;
+		} else if (sensor_imu->setup_DRDY(sensor_fifo_threshold)) {
+			sensor_fast_first_update_pending = false;
+			LOG_INF("Restored FIFO THS/WM/WTM to %d", sensor_fifo_threshold);
+		} else {
+			/* Keep the one-sample startup request pending for the next nonempty frame. */
+			LOG_WRN_RATELIMIT("Failed to restore FIFO THS/WM/WTM to %d", sensor_fifo_threshold);
 		}
 	}
 #endif

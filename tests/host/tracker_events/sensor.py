@@ -62,6 +62,7 @@ fixture = r'''
 #define CONFIG_DELAY_SLEEP_ON_STATUS 1
 #define CONFIG_SENSOR_UPDATE_TIME_LOW_NOISE_MS 13
 #define IMU_INT_EXISTS 1
+#define LOG_WRN_RATELIMIT LOG_WRN
 #define K_FOREVER (-1)
 struct host_mutex { int held; };
 #define K_MUTEX_DEFINE(name) struct host_mutex name
@@ -239,6 +240,28 @@ static void watermark_contracts(void) {
     assert(sensor_update_time_ms == 33 && sensor_fifo_threshold == 16 && watermarks[5] == 16);
     sensor_mode = SENSOR_SENSOR_MODE_LOW_NOISE;
     assert(sensor_loop_apply_mode() && sensor_update_time_ms == 13);
+
+    /* A failed first-frame restore must survive until a later nonempty frame. */
+    watermark_writes = 0;
+    assert(init_watermark() == 3 && watermarks[0] == 1);
+    watermark_write_fails = true;
+    restore_watermark(&frame);
+    assert(watermark_writes == 2 && watermarks[1] == 6 && sensor_fast_first_update_pending);
+    frame.packets = 0;
+    restore_watermark(&frame);
+    assert(watermark_writes == 2);
+    frame.packets = 1;
+    watermark_write_fails = false;
+    restore_watermark(&frame);
+    restore_watermark(&frame);
+    assert(watermark_writes == 3 && watermarks[2] == 6 && !sensor_fast_first_update_pending);
+
+    /* A one-sample target already matches the startup watermark. */
+    sensor_actual_time = .010f;
+    assert(init_watermark() == 3 && sensor_fifo_threshold == 1);
+    restore_watermark(&frame);
+    assert(watermark_writes == 4 && !sensor_fast_first_update_pending);
+    sensor_actual_time = .002f;
 }
 '''
 fixture += 'static int64_t wom_timeout_get_delay_ms(void) { return CONFIG_ACTIVE_TIMEOUT_DELAY; }\n'
