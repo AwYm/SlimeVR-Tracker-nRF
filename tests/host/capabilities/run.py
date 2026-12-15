@@ -62,7 +62,8 @@ def restore_source():
     calibration = (SRC / "sensor/calibration/calibration.c").read_text()
     header = (SRC / "system/system.h").read_text()
     constants = "\n".join(re.findall(r"^#define (?:[A-Z0-9_]+_ID|MAG_ONLINE_CALIBRATION_[A-Z]+)\s+[^\n]+", header, re.MULTILINE))
-    parts = [constants, function(system, "sys_retained_init"),
+    parts = [constants, function(system, "sys_read"), function(system, "sys_read_flag"),
+             function(system, "sys_retained_init"),
              function(calibration, "sensor_calibration_sensitivity_valid"),
              function(calibration, "sensor_calibration_read")]
     parts.extend(function(sensor, name) for name in (
@@ -164,7 +165,7 @@ def main():
                     if name == "poses":
                         sources = ["-I", str(HERE.parent / "magneto")] + sources
                         sources += [str(SRC / "sensor/magneto/magneto1_4.c"), str(SRC / "sensor/magneto/mymathlib_matrix.c")]
-                    if name == "raw" and mag:
+                    if name in ("raw", "restore") and mag:
                         tcal = ["-DCONFIG_SENSOR_USE_TCAL=1", "-DCONFIG_SENSOR_POLY_TEMP_MIN=10",
                                 "-DCONFIG_SENSOR_POLY_TEMP_MAX=45", "-DCONFIG_SENSOR_POLY_STEPS_PER_DEGREE=2"]
                         subprocess.run(cc + common + flags + tcal + sources + ["-lm", "-o", str(binary)], check=True)

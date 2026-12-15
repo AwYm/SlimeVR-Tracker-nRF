@@ -1,7 +1,10 @@
+#ifndef CONFIG_SENSOR_USE_TCAL
 #define CONFIG_SENSOR_USE_TCAL 0
+#endif
 #define CONFIG_SENSOR_TCAL_HEATED 0
 #define CONFIG_SENSOR_MAG_ODR 50
 #include <assert.h>
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdbool.h>
@@ -37,7 +40,13 @@ static atomic_t data_collection_active, data_collection_batch_active;
 static uint16_t data_collection_batch_rate_hz;
 static void wom_timeout_load(void) {}
 static uint32_t sys_get_reset_reason(void) { return 0; }
-static bool sys_nvs_init(void) { return true; }
+#define K_FOREVER -1
+static int fs, sys_storage_lock;
+static bool mount_failed;
+static void k_mutex_lock(int *lock, int timeout) { assert(!*lock && timeout == K_FOREVER); *lock = 1; }
+static void k_mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
+static bool sys_nvs_init(void) { return !mount_failed; }
+static void sensor_tcal_runtime_init_from_retained(void) {}
 static void sys_migrate_battery_curve(void) {}
 bool retained_validate(void)
 {
@@ -45,7 +54,7 @@ bool retained_validate(void)
     return warm_boot;
 }
 void retained_update(void) { retained_updates++; }
-static void sys_read(uint16_t id, void *data, size_t size);
+static int nvs_read(int *store, uint16_t id, void *data, size_t size);
 static void sensor_calibration_imu_load(void)
 {
     imu_loads++;
@@ -75,8 +84,16 @@ static void connection_update_sensor_ids(int imu, int mag)
     published_mag_status = get_server_constant_mag_id(mag);
 }
 
-static void sys_read(uint16_t id, void *data, size_t size)
+static int injected_id = -1, injected_result;
+static uint8_t injected_byte;
+static int nvs_read(int *store, uint16_t id, void *data, size_t size)
 {
+    assert(store == &fs && sys_storage_lock);
+    if (id == injected_id) {
+        /* A checksum error can arrive after the data is in the caller's buffer. */
+        memset(data, injected_byte, size);
+        return injected_result;
+    }
     const void *source = NULL;
     size_t expected = 0;
 #define RECORD(key, field) case key: source = &flash.field; expected = sizeof(flash.field); break
@@ -87,6 +104,12 @@ static void sys_read(uint16_t id, void *data, size_t size)
     RECORD(MAIN_ACC_6_BIAS_ID, accBAinv);
     RECORD(BATT_STATS_CURVE_ID, battery_pptt_curve);
     RECORD(MAIN_GYRO_SENS_ID, gyroSensScale);
+#if CONFIG_SENSOR_USE_TCAL
+    RECORD(MAIN_GYRO_TEMP_ID, gyroTemp);
+    RECORD(MAIN_GYRO_TCAL_POINTS_ID, tempCalPoints);
+    RECORD(MAIN_GYRO_TCAL_STATE_ID, tempCalState);
+    RECORD(TCAL_ENABLED_ID, tcal_enabled);
+#endif
     RECORD(RF_CHANNEL_ID, rf_channel);
     RECORD(MAG_ENABLED_ID, mag_enabled);
     RECORD(MAG_ONLINE_CALIBRATION_ID, mag_online_calibration_mode);
@@ -96,6 +119,44 @@ static void sys_read(uint16_t id, void *data, size_t size)
     assert(size == expected);
     memcpy(data, source, size);
     nvs_reads++;
+    return (int)size;
+}
+
+static void storage_failures(void)
+{
+    injected_id = PAIRED_ID;
+    injected_byte = 0xa5;
+    const int results[] = {-ENOENT, -EIO, 0, 3, 5};
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i) {
+        uint32_t data = UINT32_MAX;
+        injected_result = results[i];
+        assert(sys_read(PAIRED_ID, &data, sizeof(data)) ==
+               (injected_result < 0 ? injected_result : -EMSGSIZE));
+        assert(!data && !sys_storage_lock);
+    }
+    uint32_t data = UINT32_MAX;
+    mount_failed = true;
+    assert(sys_read(PAIRED_ID, &data, sizeof(data)) == -EIO && !data && !sys_storage_lock);
+    mount_failed = false;
+
+    warm_boot = false;
+    injected_id = MAG_ENABLED_ID;
+    injected_result = 1;
+    assert(sys_retained_init() == 0 && !retained->mag_enabled);
+#if CONFIG_SENSOR_USE_TCAL
+    injected_id = TCAL_ENABLED_ID;
+    const struct { int result; uint8_t byte; bool enabled; } cases[] = {
+        {1, 0, false}, {1, 1, true}, {1, 2, true}, {1, 255, true},
+        {-ENOENT, 0, true}, {-EIO, 0, true}, {0, 0, true}, {2, 0, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        injected_result = cases[i].result;
+        injected_byte = cases[i].byte;
+        assert(sys_retained_init() == 0);
+        assert(retained->tcal_enabled == cases[i].enabled);
+    }
+#endif
+    injected_id = -1;
 }
 
 static void magnetic_equal(const struct retained_data *expected)
@@ -212,6 +273,7 @@ static void restore_case(bool warm, enum mag_case kind, bool deferred)
 
 int main(void)
 {
+    storage_failures();
     for (int warm = 0; warm <= 1; warm++) {
         for (enum mag_case kind = MAG_VALID; kind <= MAG_IDENTITY; kind++) {
             restore_case(warm, kind, false);

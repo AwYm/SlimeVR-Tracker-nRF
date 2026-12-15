@@ -558,6 +558,16 @@ int wom_timeout_set_minutes(uint16_t minutes)
 
 static bool ram_retention_valid = false;
 
+/* Decode stored bytes before assigning to bool. Only 0 and 1 are valid. */
+static bool sys_read_flag(uint16_t id, bool fallback)
+{
+	uint8_t value;
+	if (sys_read(id, &value, sizeof(value)) || value > 1) {
+		return fallback;
+	}
+	return value != 0;
+}
+
 static int sys_retained_init(void)
 {
 	/* Dedicated atomic runtime state: reload on both cold boot and WOM wake,
@@ -597,24 +607,11 @@ static int sys_retained_init(void)
 		sys_read(MAIN_GYRO_TEMP_ID, &retained->gyroTemp, sizeof(retained->gyroTemp));
 		sys_read(MAIN_GYRO_TCAL_POINTS_ID, &retained->tempCalPoints, sizeof(retained->tempCalPoints));
 		sys_read(MAIN_GYRO_TCAL_STATE_ID, &retained->tempCalState, sizeof(retained->tempCalState));
-		/*
-		 * TCAL_ENABLED_ID:
-		 * - Present: honor stored flag
-		 * - ENOENT: default on (apply still ZRO-fallback until enough points)
-		 * Blind sys_read would zero → look explicitly disabled.
-		 */
-		{
-			bool tcal_en = true;
-			int tcal_en_err = nvs_read(&fs, TCAL_ENABLED_ID, &tcal_en, sizeof(tcal_en));
-			if (tcal_en_err >= 0) {
-				retained->tcal_enabled = tcal_en;
-			} else {
-				retained->tcal_enabled = true;
-			}
-		}
+		/* Compensation defaults on until explicitly disabled. */
+		retained->tcal_enabled = sys_read_flag(TCAL_ENABLED_ID, true);
 #endif
 		sys_read(RF_CHANNEL_ID, &retained->rf_channel, sizeof(retained->rf_channel));
-		sys_read(MAG_ENABLED_ID, &retained->mag_enabled, sizeof(retained->mag_enabled));
+		retained->mag_enabled = sys_read_flag(MAG_ENABLED_ID, false);
 		sys_read(
 			MAG_ONLINE_CALIBRATION_ID,
 			&retained->mag_online_calibration_mode,
@@ -973,36 +970,33 @@ int sys_write(uint16_t id, void *retained_ptr, const void *data, size_t len)
 	return 0;
 }
 
-void sys_read(uint16_t id, void *data, size_t len)
+int sys_read(uint16_t id, void *data, size_t len)
 {
 	k_mutex_lock(&sys_storage_lock, K_FOREVER);
-	memset(data, 0, len);
-
+	int err = -EIO;
 	if (!sys_nvs_init()) {
 		LOG_ERR("sys_read: NVS init failed, cannot read ID %d", id);
-		k_mutex_unlock(&sys_storage_lock);
-		return;
-	}
-	int err = nvs_read(&fs, id, data, len);
-	if (err < 0) {
-		if (err == -ENOENT) // suppress ENOENT
-		{
-			LOG_DBG("No entry exists for ID %d, read data set to zero", id);
+	} else {
+		int bytes = nvs_read(&fs, id, data, len);
+		if (bytes < 0) {
+			err = bytes;
+			if (err != -ENOENT) {
+				LOG_ERR("NVS read failed for ID %d: %d", id, err);
+			}
+		} else if ((size_t)bytes != len) {
+			/* nvs_read returns the stored length, even for a truncated read. */
+			LOG_WRN("NVS ID %d holds %d bytes, expected %zu", id, bytes, len);
+			err = -EMSGSIZE;
 		} else {
-			LOG_ERR("Failed to read from NVS, error: %d", err);
-			LOG_WRN("Read data set to zero");
+			err = 0;
 		}
-		k_mutex_unlock(&sys_storage_lock);
-		return;
 	}
-	if ((size_t)err != len) {
-		/* nvs_read returns the stored length. A record of another size has a
-		 * different layout (e.g. a T-Cal buffer from another temperature range):
-		 * applying its prefix would misplace fields, so treat it as absent. */
-		LOG_WRN("NVS ID %d holds %d bytes, expected %zu: ignored, read data set to zero", id, err, len);
+	if (err) {
+		/* Validation can fail after NVS has already filled the buffer. */
 		memset(data, 0, len);
 	}
 	k_mutex_unlock(&sys_storage_lock);
+	return err;
 }
 
 int sys_clear(void)

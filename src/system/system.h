@@ -74,7 +74,9 @@ void sys_warm_transaction_end(bool retained_changed);
 void sys_warm_feedback_arm(uint32_t identity); /* Call only with warm transaction held. */
 #endif
 int sys_flush_warm(void); /* Existing eager flush policy; negative persistence error. */
-void sys_read(uint16_t id, void *data, size_t len);
+/* Returns 0 for an exact record, -ENOENT if absent, -EMSGSIZE for another
+ * layout, or a negative storage error. All failures zero the destination. */
+int sys_read(uint16_t id, void *data, size_t len);
 /* Caller-confirmed reset; cancels deferred IMU writes before clearing storage.
  * Storage errors are logged; live runtime settings still require a reboot. */
 int sys_clear(void); /* Caller confirms destructive clear; 0: cleared, negative: failed. */

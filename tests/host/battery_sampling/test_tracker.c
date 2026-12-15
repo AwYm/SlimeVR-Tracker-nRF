@@ -61,10 +61,16 @@ static void k_mutex_unlock(struct k_mutex *mutex)
 }
 static unsigned char storage[21][64];
 static int write_error, write_calls;
-static void sys_read(uint16_t id, void *data, size_t len)
+static int read_error, read_error_id;
+static int sys_read(uint16_t id, void *data, size_t len)
 {
     assert(id < ARRAY_SIZE(storage) && len <= sizeof(storage[0]));
+    if (read_error && id == read_error_id) {
+        memset(data, 0, len);
+        return read_error;
+    }
     memcpy(data, storage[id], len);
+    return 0;
 }
 static int sys_write(uint16_t id, void *retained_ptr, const void *data, size_t len)
 {
@@ -304,6 +310,33 @@ int main(int argc, char **argv)
         wom_wake(argv[1]);
     } else if (!strcmp(argv[1], "console")) {
         console_scenario();
+    } else if (!strcmp(argv[1], "read_failure")) {
+        setup_discharge();
+        seed(18, 400000);
+        read_error_id = 18;
+        read_error = -EIO;
+        sys_update_battery_tracker(9000, false);
+        assert(write_calls == 0 && retained->battery_interval_pending_runtime == 300000);
+        ticks += 1000;
+        read_error = -EMSGSIZE;
+        sys_update_battery_tracker(9000, false);
+        assert(write_calls == 0 && retained->battery_pptt_saved == 9500);
+        read_error = 0;
+        sys_update_battery_tracker(9000, false);
+        assert(write_calls == 1 && retained->battery_interval_pending_runtime == 0);
+        assert(interval(18).cycles == 2 && interval(18).runtime == 700000);
+
+        /* A missing record can start a new interval. An unreadable record
+         * must not be mistaken for a gap when recalculating the curve. */
+        read_error_id = 0;
+        read_error = -ENOENT;
+        assert(write_interval(0, 300000));
+        seed(1, 300000);
+        read_error_id = 18;
+        read_error = -EIO;
+        retained->battery_pptt_curve[0] = 250;
+        update_curve();
+        assert(write_calls == 2 && retained->battery_pptt_curve[0] == 250);
     } else if (!strcmp(argv[1], "retry")) {
         setup_discharge();
         seed(18, 400000);

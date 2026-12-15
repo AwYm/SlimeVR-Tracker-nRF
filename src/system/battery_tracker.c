@@ -1,6 +1,7 @@
 #include "retained.h"
 #include "system/system.h"
 
+#include <errno.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
@@ -207,7 +208,9 @@ static void reset_tracker(int16_t pptt)
 static bool write_interval(uint8_t interval_id, uint64_t runtime)
 {
 	struct battery_tracker_interval interval = {0};
-	sys_read(BATT_STATS_INTERVAL_0 + interval_id, &interval, sizeof(interval));
+	int err = sys_read(BATT_STATS_INTERVAL_0 + interval_id, &interval, sizeof(interval));
+	if (err && err != -ENOENT)
+		return false; // Retry the pending interval without overwriting unread history.
 
 	interval.cycles++;
 	interval.runtime += runtime;
@@ -215,7 +218,7 @@ static bool write_interval(uint8_t interval_id, uint64_t runtime)
 		interval.runtime_min = runtime;
 	if (runtime > interval.runtime_max)
 		interval.runtime_max = runtime;
-	int err = sys_write(BATT_STATS_INTERVAL_0 + interval_id, NULL, &interval, sizeof(interval));
+	err = sys_write(BATT_STATS_INTERVAL_0 + interval_id, NULL, &interval, sizeof(interval));
 	if (err)
 	{
 		LOG_ERR("Interval %u not saved: %d", interval_id, err);
@@ -348,7 +351,9 @@ static void update_curve(void)
 	for (uint8_t i = 0; i < 19; i++)
 	{
 		struct battery_tracker_interval interval = {0};
-		sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
+		int err = sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
+		if (err && err != -ENOENT)
+			return; // Keep the existing curve if the history could not be read.
 #if DEBUG
 		LOG_DBG("Interval %u: %u cycles, %llu us", i, interval.cycles, k_ticks_to_us_floor64(interval.runtime));
 #endif

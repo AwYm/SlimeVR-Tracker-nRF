@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="battery-tracker-") as directory:
         "-DCONFIG_CONNECTION_RAW_COLLECTION=1", "-DCONFIG_SENSOR_USE_MAGNETOMETER=1", f"-I{tmp}",
         "-DCONFIG_BATTERY_USE_REG_BUCK_MAPPING=1", f"-I{ROOT / 'src'}",
         str(HERE / "test_tracker.c"), "-o", str(binary)], check=True)
-    for scenario in ("retry", "retry_crossed", "retry_missed", "retry_charge",
+    for scenario in ("read_failure", "retry", "retry_crossed", "retry_missed", "retry_charge",
                      "retry_charge_failure", "short", "short_crossed", "short_charge", "partial",
                      "rebound_transient", "rebound_persistent", "rebound_charge",
                      "curve_top", "curve", "curve_failure", "reset", "reset_failure", "migration", "insufficient", "gaps", "console"):

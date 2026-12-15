@@ -38,7 +38,7 @@ def declaration(source, name):
 
 
 start = system.index("/* Deferred NVS slots for warm-durable IDs")
-end = system.index("\nvoid sys_read(", start)
+end = system.index("\nint sys_read(", start)
 production = system[start:end]
 production += "\n" + function(calibration, "sensor_calibration_result")
 production += "\n" + function(heated, "heat_feedback_finish_locked")
