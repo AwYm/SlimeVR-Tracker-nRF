@@ -523,6 +523,30 @@ int main(int argc, char **argv)
         assert(sys_reset_battery_tracker() == write_error);
         assert(sys_get_calibrated_battery_pptt(500) == 500);
         assert(sys_get_battery_remaining_time_estimate() == 0);
+    } else if (!strcmp(argv[1], "migration_top") || !strcmp(argv[1], "migration_repair")) {
+        /* Legacy equal-duration intervals from 30% through 90% or 95%.
+         * Some devices have already saved a migration scaled to 100%. */
+        for (int last = 16; last <= 17; ++last) {
+            memset(retained->battery_pptt_curve, 0, sizeof(retained->battery_pptt_curve));
+            for (int i = 6; i <= last; ++i) {
+                retained->battery_pptt_curve[i] = !strcmp(argv[1], "migration_top")
+                    ? (i + 1) * 500 : 5400 + (i - 5) * 4600 / (last - 4);
+            }
+            assert(sys_migrate_battery_curve());
+            assert(!sys_migrate_battery_curve());
+            assert(write_calls == last - 15);
+            assert(!memcmp(storage[BATT_STATS_CURVE_ID], retained->battery_pptt_curve,
+                           sizeof(retained->battery_pptt_curve)));
+            int previous = -1;
+            for (int raw = 0; raw <= 10000; ++raw) {
+                int calibrated = sys_get_calibrated_battery_pptt(raw);
+                assert(calibrated >= previous && calibrated <= 10000);
+                previous = calibrated;
+            }
+            assert(sys_get_calibrated_battery_pptt(3000) == 5400);
+            assert(sys_get_calibrated_battery_pptt(9500) == 9500);
+            if (last == 16) assert(sys_get_calibrated_battery_pptt(9000) == 9200);
+        }
     } else if (!strcmp(argv[1], "migration")) {
         retained->battery_pptt_curve[5] = 3000;
         assert(sys_get_calibrated_battery_pptt(3000) == 3000);

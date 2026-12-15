@@ -284,6 +284,16 @@ static void update_tracker(int16_t pptt)
 	retained->battery_runtime_saved = retained->battery_runtime_sum;
 }
 
+/* A learned range joins the default curve at both ends. The last stored
+ * point is at 90%, and apply_curve() fixes the next boundary at 95%. */
+static int32_t curve_boundary(int32_t i)
+{
+	if (i < 0)
+		return 0;
+	return i < (int32_t)ARRAY_SIZE(default_battery_pptt_curve)
+		? default_battery_pptt_curve[i] : (i + 1) * 500;
+}
+
 bool sys_migrate_battery_curve(void)
 {
 	int32_t first_valid = -1;
@@ -299,17 +309,29 @@ bool sys_migrate_battery_curve(void)
 		}
 	}
 
-	if (first_valid < 2 || last_filled < first_valid)
+	if (first_valid < 0)
 		return false;
 
-	if (retained->battery_pptt_curve[first_valid] >= default_battery_pptt_curve[first_valid - 1])
+	int32_t new_lo = curve_boundary(first_valid - 1);
+	int32_t new_hi = curve_boundary(last_filled + 1);
+	int32_t old_lo, old_hi;
+	if (first_valid >= 2 && retained->battery_pptt_curve[first_valid] < new_lo)
+	{
+		// Legacy curves used uncalibrated 5% boundaries.
+		old_lo = first_valid * 500;
+		old_hi = (last_filled + 2) * 500;
+	}
+	else if (last_filled >= 16 && retained->battery_pptt_curve[last_filled] > new_hi
+		&& retained->battery_pptt_curve[last_filled] <= 10000)
+	{
+		/* Earlier builds scaled these ranges to 100%. Repair an already
+		 * saved overshoot without remapping a valid curve on every boot. */
+		old_lo = new_lo;
+		old_hi = 10000;
+	}
+	else
 		return false;
 
-	int32_t old_lo = first_valid * 500;
-	int32_t old_hi = old_lo + (last_filled + 2 - first_valid) * 500;
-	int32_t new_lo = default_battery_pptt_curve[first_valid - 1];
-	int32_t next_boundary = last_filled + 1;
-	int32_t new_hi = (next_boundary < 17) ? default_battery_pptt_curve[next_boundary] : 10000;
 	int32_t old_span = old_hi - old_lo;
 	int32_t new_span = new_hi - new_lo;
 
@@ -382,12 +404,8 @@ static void update_curve(void)
 
 	memset(curve, 0, sizeof(curve));
 
-	int32_t lo_cal = (first_valid > 0) ? default_battery_pptt_curve[first_valid - 1] : 0;
-	/* Interval i ends at curve point i. No point exists past 90%, where
-	 * apply_curve() pins the 95% boundary to 9500 (interval 19, 95-100%,
-	 * is never recorded), so the learned range must end there too. */
-	int32_t hi_cal = (last_valid < (int32_t)ARRAY_SIZE(default_battery_pptt_curve))
-		? default_battery_pptt_curve[last_valid] : (last_valid + 1) * 500;
+	int32_t lo_cal = curve_boundary(first_valid - 1);
+	int32_t hi_cal = curve_boundary(last_valid);
 	int32_t cal_span = hi_cal - lo_cal;
 
 	if (cal_span <= 0)
