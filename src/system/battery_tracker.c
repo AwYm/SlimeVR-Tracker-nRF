@@ -13,7 +13,6 @@ enum battery_cache_valid {
 	BATTERY_CACHE_RUNTIME_MAX_ESTIMATE = 4,
 	BATTERY_CACHE_REMAINING_TIME_ESTIMATE = 8,
 	BATTERY_CACHE_CYCLES = 16,
-	BATTERY_CACHE_CALIBRATION_COVERAGE = 32,
 	BATTERY_CACHE_CALIBRATED_PPTT = 64,
 };
 
@@ -58,108 +57,78 @@ static int32_t get_battery_curve_point(size_t index)
 	return learned_pptt != 0 ? learned_pptt : default_battery_pptt_curve[index];
 }
 
-static int32_t get_interval_span(uint8_t i)
+/* A learned range joins the default curve at both ends. The last stored
+ * point is at 90%, and apply_curve() fixes the next boundary at 95%. */
+static int32_t curve_boundary(int32_t i)
 {
-	if (i >= ARRAY_SIZE(default_battery_pptt_curve))
-		return 10000 - default_battery_pptt_curve[ARRAY_SIZE(default_battery_pptt_curve) - 1];
-	int32_t hi = default_battery_pptt_curve[i];
-	int32_t lo = (i > 0) ? default_battery_pptt_curve[i - 1] : 0;
-	return hi - lo;
-}
-
-static uint64_t cb_runtime_avg(uint8_t i, uint64_t *out)
-{
-	struct battery_tracker_interval interval = {0};
-	sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
-	if (interval.cycles == 0)
+	if (i < 0)
 		return 0;
-	*out = interval.runtime / interval.cycles;
-	return *out;
+	return i < (int32_t)ARRAY_SIZE(default_battery_pptt_curve)
+		? default_battery_pptt_curve[i] : (i + 1) * 500;
 }
 
-static uint64_t cb_runtime_min(uint8_t i, uint64_t *out)
+/* Allow summing 20 buckets and scaling by 10000 without wrapping. */
+#define MAX_INTERVAL_TICKS (UINT64_MAX / (20U * 10000U))
+enum { INTERVAL_UNUSABLE = 1 };
+
+/* A different record layout cannot recover on retry. Leave it untouched,
+ * skip that bucket, and keep transient storage errors retryable. */
+static int read_interval(uint8_t i, struct battery_tracker_interval *interval)
 {
-	struct battery_tracker_interval interval = {0};
-	sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
-	if (interval.cycles == 0)
+	int err = sys_read(BATT_STATS_INTERVAL_0 + i, interval, sizeof(*interval));
+	if (err == -ENOENT)
 		return 0;
-	*out = interval.runtime_min;
-	return *out;
+	if (err == -EMSGSIZE)
+		return INTERVAL_UNUSABLE;
+	if (err)
+		return err;
+	if (!interval->cycles)
+		return interval->runtime ? INTERVAL_UNUSABLE : 0;
+	uint64_t average = interval->runtime / interval->cycles;
+	if (!average || average > MAX_INTERVAL_TICKS || interval->runtime_min > MAX_INTERVAL_TICKS
+	    || interval->runtime_max > MAX_INTERVAL_TICKS)
+		return INTERVAL_UNUSABLE;
+	return 0;
 }
 
-static uint64_t cb_runtime_max(uint8_t i, uint64_t *out)
+/* Use one rate across the entire discharge, including partial buckets.
+ * Changing the fitted rate at each 5% crossing makes the estimate jump. */
+static bool estimate_runtime(uint8_t metric, int16_t pptt, uint64_t *result)
 {
-	struct battery_tracker_interval interval = {0};
-	sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
-	if (interval.cycles == 0)
-		return 0;
-	*out = interval.runtime_max;
-	return *out;
-}
-
-static uint64_t extrapolate_runtime(uint64_t (*cb)(uint8_t, uint64_t *),
-	uint32_t mask)
-{
-	uint64_t known_sum = 0;
-	uint64_t known_span_sum = 0;
-
-	for (uint8_t i = 0; i < 19; i++)
+	uint64_t known_ticks = 0, remaining_ticks = 0;
+	uint32_t known_span = 0, missing_weight = 0;
+	for (int i = 0; i < 20; i++)
 	{
-		if (mask && !(mask & (1U << i)))
-			continue;
-
-		uint64_t val = 0;
-		if (cb(i, &val) == 0)
-			continue;
-
-		known_sum += val;
-		known_span_sum += get_interval_span(i);
-	}
-
-	uint64_t rate = 0;
-	if (known_span_sum > 0)
-		rate = known_sum / known_span_sum;
-
-	if (rate == 0)
-	{
-		uint64_t all_sum = 0, all_span = 0;
-		for (uint8_t i = 0; i < 19; i++)
+		// 95-100% has no recorded interval. Estimate it like any other gap.
+		struct battery_tracker_interval interval = {0};
+		int err = i < 19 ? read_interval(i, &interval) : 0;
+		if (err < 0)
+			return false;
+		uint64_t ticks = 0;
+		if (!err && interval.cycles)
 		{
-			uint64_t val = 0;
-			if (cb(i, &val) == 0)
-				continue;
-			all_sum += val;
-			all_span += get_interval_span(i);
+			if (metric == BATTERY_CACHE_RUNTIME_MIN_ESTIMATE)
+				ticks = interval.runtime_min;
+			else if (metric == BATTERY_CACHE_RUNTIME_MAX_ESTIMATE)
+				ticks = interval.runtime_max;
+			else
+				ticks = interval.runtime / interval.cycles;
 		}
-		if (all_span > 0)
-			rate = all_sum / all_span;
+		uint32_t span = curve_boundary(i) - curve_boundary(i - 1);
+		uint32_t portion = MIN(500, MAX(0, pptt - i * 500));
+		if (ticks)
+		{
+			known_ticks += ticks;
+			known_span += span;
+			remaining_ticks += ticks * portion / 500;
+		}
+		else
+			missing_weight += span * portion;
 	}
-
-	if (rate == 0)
-		return 0;
-
-	uint64_t total = known_sum;
-	for (uint8_t i = 0; i < 19; i++)
-	{
-		if (mask && !(mask & (1U << i)))
-			continue;
-
-		uint64_t val = 0;
-		if (cb(i, &val) > 0)
-			continue;
-
-		total += rate * get_interval_span(i);
-	}
-
-	return total;
-}
-
-static uint64_t extrapolate_interval_runtime(uint64_t (*cb)(uint8_t, uint64_t *),
-	uint8_t i)
-{
-	if (i >= 19)
-		return 0;
-	return extrapolate_runtime(cb, 1U << i);
+	if (known_span)
+		remaining_ticks += (known_ticks / known_span) * missing_weight / 500;
+	*result = remaining_ticks;
+	return true;
 }
 
 static void update_statistics(void)
@@ -208,9 +177,11 @@ static void reset_tracker(int16_t pptt)
 static bool write_interval(uint8_t interval_id, uint64_t runtime)
 {
 	struct battery_tracker_interval interval = {0};
-	int err = sys_read(BATT_STATS_INTERVAL_0 + interval_id, &interval, sizeof(interval));
-	if (err && err != -ENOENT)
+	int err = read_interval(interval_id, &interval);
+	if (err < 0)
 		return false; // Retry the pending interval without overwriting unread history.
+	if (err == INTERVAL_UNUSABLE || interval.cycles == UINT16_MAX || runtime > MAX_INTERVAL_TICKS)
+		return true; // Advance past this interval without replacing its record.
 
 	interval.cycles++;
 	interval.runtime += runtime;
@@ -282,16 +253,6 @@ static void update_tracker(int16_t pptt)
 	}
 	retained->battery_pptt_saved = boundary;
 	retained->battery_runtime_saved = retained->battery_runtime_sum;
-}
-
-/* A learned range joins the default curve at both ends. The last stored
- * point is at 90%, and apply_curve() fixes the next boundary at 95%. */
-static int32_t curve_boundary(int32_t i)
-{
-	if (i < 0)
-		return 0;
-	return i < (int32_t)ARRAY_SIZE(default_battery_pptt_curve)
-		? default_battery_pptt_curve[i] : (i + 1) * 500;
 }
 
 bool sys_migrate_battery_curve(void)
@@ -373,8 +334,13 @@ static void update_curve(void)
 	for (uint8_t i = 0; i < 19; i++)
 	{
 		struct battery_tracker_interval interval = {0};
-		int err = sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
-		if (err && err != -ENOENT)
+		int err = read_interval(i, &interval);
+		if (err == INTERVAL_UNUSABLE)
+		{
+			intervals[i] = 0;
+			continue;
+		}
+		if (err)
 			return; // Keep the existing curve if the history could not be read.
 #if DEBUG
 		LOG_DBG("Interval %u: %u cycles, %llu us", i, interval.cycles, k_ticks_to_us_floor64(interval.runtime));
@@ -396,7 +362,7 @@ static void update_curve(void)
 		}
 	}
 
-	if (valid_intervals < 2 || first_valid < 0) // not enough data
+	if (valid_intervals < 2 || first_valid < 0 || !curve_runtime) // not enough data
 	{
 		LOG_WRN("Not enough data to calculate discharge curve");
 		return;
@@ -465,7 +431,8 @@ void sys_update_battery_tracker_voltage(int mV, bool plugged)
 {
 	k_mutex_lock(&battery_tracker_lock, K_FOREVER);
 	last_mV = mV;
-	if (!plugged)
+	// Negative ADC errors are diagnostic only. Keep the last reading and its age.
+	if (!plugged && mV >= 0)
 	{
 		last_unplugged_mV = mV;
 		last_unplugged_time = k_uptime_ticks();
@@ -656,16 +623,12 @@ uint64_t sys_get_last_unplugged_time(void)
 	return time;
 }
 
-static uint64_t get_runtime_estimate(uint64_t (*cb)(uint8_t, uint64_t *),
-				    uint8_t cache_bit, uint64_t *cache)
+static uint64_t get_runtime_estimate(uint8_t cache_bit, uint64_t *cache)
 {
 	k_mutex_lock(&battery_tracker_lock, K_FOREVER);
-	if (!(valid_cache_mask & cache_bit))
-	{
-		*cache = extrapolate_runtime(cb, 0);
+	if (!(valid_cache_mask & cache_bit) && estimate_runtime(cache_bit, 10000, cache))
 		valid_cache_mask |= cache_bit;
-	}
-	uint64_t result = *cache;
+	uint64_t result = (valid_cache_mask & cache_bit) ? *cache : 0;
 	k_mutex_unlock(&battery_tracker_lock);
 	return result;
 }
@@ -674,21 +637,21 @@ uint64_t sys_get_battery_runtime_estimate(void)
 {
 	static uint64_t runtime = 0;
 
-	return get_runtime_estimate(cb_runtime_avg, BATTERY_CACHE_RUNTIME_ESTIMATE, &runtime);
+	return get_runtime_estimate(BATTERY_CACHE_RUNTIME_ESTIMATE, &runtime);
 }
 
 uint64_t sys_get_battery_runtime_min_estimate(void)
 {
 	static uint64_t runtime = 0;
 
-	return get_runtime_estimate(cb_runtime_min, BATTERY_CACHE_RUNTIME_MIN_ESTIMATE, &runtime);
+	return get_runtime_estimate(BATTERY_CACHE_RUNTIME_MIN_ESTIMATE, &runtime);
 }
 
 uint64_t sys_get_battery_runtime_max_estimate(void)
 {
 	static uint64_t runtime = 0;
 
-	return get_runtime_estimate(cb_runtime_max, BATTERY_CACHE_RUNTIME_MAX_ESTIMATE, &runtime);
+	return get_runtime_estimate(BATTERY_CACHE_RUNTIME_MAX_ESTIMATE, &runtime);
 }
 
 static uint64_t get_remaining_time_estimate(void)
@@ -704,27 +667,8 @@ static uint64_t get_remaining_time_estimate(void)
 	if (pptt < 0)
 		return 0; // no valid pptt
 
-	uint8_t full_intervals = pptt / 500;
-	if (full_intervals > 19)
-		full_intervals = 19;
-
-	uint32_t mask = 0;
-	for (uint8_t i = 0; i < full_intervals; i++)
-		mask |= (1U << i);
-
-	result = (full_intervals > 0) ? extrapolate_runtime(cb_runtime_avg, mask) : 0;
-
-	uint16_t partial_pptt = (uint16_t)(pptt % 500);
-	if (partial_pptt > 0 && full_intervals < 19)
-	{
-		uint64_t interval_runtime = extrapolate_interval_runtime(cb_runtime_avg, full_intervals);
-		result += interval_runtime * partial_pptt / 500;
-	}
-
-	LOG_DBG("Remaining: raw=%.2f%%, full_intervals=%u, %llu us",
-		(double)pptt / 100.0, full_intervals,
-		k_ticks_to_us_floor64(result));
-
+	if (!estimate_runtime(BATTERY_CACHE_REMAINING_TIME_ESTIMATE, pptt, &result))
+		return 0;
 	valid_cache_mask |= BATTERY_CACHE_REMAINING_TIME_ESTIMATE;
 	return result;
 }
@@ -737,25 +681,38 @@ uint64_t sys_get_battery_remaining_time_estimate(void)
 	return result;
 }
 
+static uint32_t cached_cycles;
+static uint8_t cached_coverage;
+
+static bool load_battery_counts(void)
+{
+	if (valid_cache_mask & BATTERY_CACHE_CYCLES)
+		return true;
+	uint32_t cycles = 0;
+	uint8_t coverage = 0;
+	for (uint8_t i = 0; i < 19; i++)
+	{
+		struct battery_tracker_interval interval;
+		int err = read_interval(i, &interval);
+		if (err == INTERVAL_UNUSABLE)
+			continue;
+		if (err)
+			return false;
+		cycles += interval.cycles;
+		if (interval.cycles)
+			coverage++;
+	}
+	cached_cycles = cycles;
+	cached_coverage = coverage;
+	valid_cache_mask |= BATTERY_CACHE_CYCLES;
+	return true;
+}
+
 // LSB is 1/20 cycles
 uint32_t sys_get_battery_cycles(void)
 {
-	static uint32_t cycles = 0;
-
 	k_mutex_lock(&battery_tracker_lock, K_FOREVER);
-	if (!(valid_cache_mask & BATTERY_CACHE_CYCLES))
-	{
-		cycles = 0;
-		for (uint8_t i = 0; i < 19; i++)
-		{
-			struct battery_tracker_interval interval;
-			sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
-			cycles += interval.cycles;
-		}
-		valid_cache_mask |= BATTERY_CACHE_CYCLES;
-	}
-
-	uint32_t result = cycles;
+	uint32_t result = load_battery_counts() ? cached_cycles : 0;
 	k_mutex_unlock(&battery_tracker_lock);
 	return result;
 }
@@ -763,23 +720,8 @@ uint32_t sys_get_battery_cycles(void)
 // LSB is 5% intervals
 uint8_t sys_get_battery_calibration_coverage(void)
 {
-	static uint8_t valid_intervals = 0;
-
 	k_mutex_lock(&battery_tracker_lock, K_FOREVER);
-	if (!(valid_cache_mask & BATTERY_CACHE_CALIBRATION_COVERAGE))
-	{
-		valid_intervals = 0;
-		for (uint8_t i = 0; i < 19; i++)
-		{
-			struct battery_tracker_interval interval;
-			sys_read(BATT_STATS_INTERVAL_0 + i, &interval, sizeof(interval));
-			if (interval.cycles > 0)
-				valid_intervals++;
-		}
-		valid_cache_mask |= BATTERY_CACHE_CALIBRATION_COVERAGE;
-	}
-
-	uint8_t result = valid_intervals;
+	uint8_t result = load_battery_counts() ? cached_coverage : 0;
 	k_mutex_unlock(&battery_tracker_lock);
 	return result;
 }

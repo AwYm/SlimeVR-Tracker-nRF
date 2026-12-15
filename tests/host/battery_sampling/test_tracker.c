@@ -207,6 +207,13 @@ static void console_scenario(void)
     sys_update_battery_tracker(7500, false);
     assert_battery_rendering(3900, 7500);
 
+    uint64_t sampled_at = sys_get_last_unplugged_time();
+    ticks += 1000;
+    power_battery_feed_and_track(false, false, -EIO, false, -EIO);
+    assert(sys_get_battery_mV() == -EIO);
+    assert(sys_get_last_unplugged_time() == sampled_at);
+    assert_battery_rendering(3900, 7500);
+
     /* Real empty-battery SOC is valid and must not be hidden with the sentinel. */
     ticks += 1000;
     sys_update_battery_tracker_voltage(3000, false);
@@ -310,6 +317,60 @@ int main(int argc, char **argv)
         wom_wake(argv[1]);
     } else if (!strcmp(argv[1], "console")) {
         console_scenario();
+    } else if (!strcmp(argv[1], "bad_layout")) {
+        setup_discharge();
+        seed(18, 400000);
+        read_error_id = 18;
+        read_error = -EMSGSIZE;
+        for (int pct = 9000; pct >= 8000; pct -= 50) {
+            sys_update_battery_tracker(pct, false);
+            ticks += 60000;
+        }
+        assert(!retained->battery_interval_pending_runtime && write_calls == 2);
+        assert(interval(17).runtime == 600000 && interval(16).runtime == 600000);
+        update_curve();
+        assert(write_calls == 3);
+        read_error = 0;
+        assert(interval(18).runtime == 400000);
+    } else if (!strcmp(argv[1], "bad_runtime")) {
+        seed(0, 0);
+        seed(1, 0);
+        seed(2, UINT64_MAX);
+        retained->battery_pptt_curve[0] = 250;
+        update_curve();
+        assert(write_calls == 0 && retained->battery_pptt_curve[0] == 250);
+        assert(!sys_get_battery_runtime_estimate());
+    } else if (!strcmp(argv[1], "read_cache")) {
+        seed(1, 600000);
+        read_error_id = 1;
+        read_error = -EIO;
+        last_unplugged_runtime = 70000;
+        last_unplugged_pptt = 5000;
+        assert(!sys_get_battery_cycles() && !sys_get_battery_calibration_coverage());
+        assert(!sys_get_battery_runtime_estimate() && !sys_get_battery_remaining_time_estimate());
+        assert(!sys_get_battery_runtime_min_estimate() && !sys_get_battery_runtime_max_estimate());
+        read_error = 0;
+        assert(sys_get_battery_cycles() == 1 && sys_get_battery_calibration_coverage() == 1);
+        assert(sys_get_battery_runtime_estimate() == 12000000);
+        assert(sys_get_battery_runtime_min_estimate() == 12000000);
+        assert(sys_get_battery_runtime_max_estimate() == 12000000);
+        assert(sys_get_battery_remaining_time_estimate() == 8280000);
+    } else if (!strcmp(argv[1], "sparse_runtime")) {
+        seed(0, 3000000);
+        seed(2, 600000);
+        last_unplugged_runtime = 70000;
+        uint64_t previous = 0;
+        for (int pct = 0; pct <= 10000; ++pct) {
+            last_unplugged_pptt = pct;
+            valid_cache_mask = 0;
+            uint64_t remaining = sys_get_battery_remaining_time_estimate();
+            /* The steepest gap spans 1500 calibrated units in 500 raw steps. */
+            assert(remaining >= previous && remaining - previous <= 9000);
+            if (pct == 1499) assert(remaining == 5098800);
+            if (pct == 1500) assert(remaining == 5100000);
+            previous = remaining;
+        }
+        assert(previous == sys_get_battery_runtime_estimate());
     } else if (!strcmp(argv[1], "read_failure")) {
         setup_discharge();
         seed(18, 400000);
@@ -318,7 +379,7 @@ int main(int argc, char **argv)
         sys_update_battery_tracker(9000, false);
         assert(write_calls == 0 && retained->battery_interval_pending_runtime == 300000);
         ticks += 1000;
-        read_error = -EMSGSIZE;
+        read_error = -EIO;
         sys_update_battery_tracker(9000, false);
         assert(write_calls == 0 && retained->battery_pptt_saved == 9500);
         read_error = 0;
