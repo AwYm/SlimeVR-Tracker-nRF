@@ -26,7 +26,7 @@ send = fn(ota, 'ota_send_fw_info')
 boot_info = fn((ROOT/'src/system/system.c').read_text(), 'sys_get_bootloader_info')
 headers = (ROOT/'src/system/esb_ota.h').read_text() + '\n' + (ROOT/'src/connection/esb.h').read_text()
 constants = '\n'.join(re.findall(
-    r'^#define (?:OTA_FW_INFO_\w+|ESB_OTA_FW_INFO_TYPE|OTA_BOARD_TARGET_MAX|OTA_PROTOCOL_VERSION|OTA_BOOTLOADER_ADAFRUIT_UF2)\b.*',
+    r'^#define (?:OTA_FW_INFO_\w+|ESB_OTA_FW_INFO_TYPE|OTA_BOARD_TARGET_MAX|OTA_PROTOCOL_VERSION|OTA_BOOTLOADER_\w+)\b.*',
     headers, re.MULTILINE))
 prefix = r'''
 #include <assert.h>
@@ -41,7 +41,9 @@ prefix = r'''
 #define LOG_WRN(...) ((void)0)
 #include "connection/relay_protocol.h"
 #define crc8_ccitt relay_crc8
-#define IS_ENABLED(x) 0
+/* Zephyr's IS_ENABLED() is 0 for an undefined option; #if defined() must also see it absent. */
+#define IS_ENABLED(x) IS_ENABLED_##x
+#define IS_ENABLED_CONFIG_BOOTLOADER_MCUBOOT 0
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define CONFIG_BUILD_OUTPUT_UF2 1
 #define ADAFRUIT_FAULT_RECOVERY 1
@@ -87,6 +89,7 @@ static bool connection_get_data_collection(void){return false;}
 static int clocks_start(void){clock_status=true;return 0;}
 static bool lf_synth;
 #define CONFIG_CLOCK_USE_LF_SYNTH lf_synth
+#define IS_ENABLED_CONFIG_CLOCK_USE_LF_SYNTH lf_synth
 static unsigned clocks_stop_generation,clk_mgr;
 static bool clocks_hf_owned=true;
 static unsigned irq_lock(void){return 0;}
