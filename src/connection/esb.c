@@ -4541,7 +4541,11 @@ bool esb_channel_search_poll(bool blocked)
 		LOG_WRN("Ping failed, total failures: %u", ping_failures);
 		ping_warning_at = now + 10000;
 	}
-	if (ping_failures >= TX_ERROR_THRESHOLD && connection_error_start_time == 0) {
+	/* A PONG can end an outage but leave its start set (error status vetoed
+	 * by USB or calibration, or recovery hysteresis pending). A new outage
+	 * counted here must still re-arm the timeout, which needs RECOVERING. */
+	if (ping_failures >= TX_ERROR_THRESHOLD
+	    && (connection_error_start_time == 0 || esb_conn_state != ESB_ST_RECOVERING)) {
 		connection_error_start_time = now;
 		esb_conn_state = ESB_ST_RECOVERING;
 		set_status(SYS_STATUS_CONNECTION_ERROR, true);

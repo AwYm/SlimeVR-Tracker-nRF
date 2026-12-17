@@ -1464,11 +1464,46 @@ static void scan_sequences(void) {
     puts("channels: actual recovery and pairing, all homes, 51 evens, odd home, two wraps PASS");
 }
 
+#if CONFIG_CONNECTION_OVER_HID
+/* An own PONG after a USB-vetoed outage leaves its start set. A later outage
+ * counted by the search owner must still re-arm the battery timeout. */
+static void stale_outage_start(void) {
+    reset(84);
+    ping_interval_ms = 400;
+    memcpy(paired_addr, storage.paired_addr, sizeof(paired_addr));
+    status_state = SYS_STATUS_USB_CONNECTED;
+    esb_conn_state = ESB_ST_RECOVERING;
+    connection_error_start_time = now;
+    ping_failures = TX_ERROR_THRESHOLD;
+    poll_loss();
+    assert(!get_status(SYS_STATUS_CONNECTION_ERROR) && !off_requests);
+    channel_confirmed = true;
+    record_ping_admission(ping_counter);
+    pong_after_clock_read = true;
+    (void)k_uptime_get();
+    assert(delivered_pongs == 1 && esb_conn_state == ESB_ST_PAIRED && !ping_failures);
+    assert(connection_error_start_time == 100);
+    set_status(SYS_STATUS_USB_CONNECTED, false);
+    int64_t lost = now;
+    while (now < lost + 200000 && ping_failures < TX_ERROR_THRESHOLD) {
+        now += 50; owner_tick();
+    }
+    assert(ping_failures >= TX_ERROR_THRESHOLD && esb_conn_state == ESB_ST_RECOVERING);
+    assert(connection_error_start_time == now);
+    int64_t reached = now;
+    while (now < reached + CONFIG_CONNECTION_TIMEOUT_DELAY + 1000 && !off_requests) {
+        now += 100; poll_loss();
+    }
+    assert(off_requests == 1 && now - reached > CONFIG_CONNECTION_TIMEOUT_DELAY);
+}
+#endif
+
 int main(int argc, char **argv) {
 #if CONFIG_CONNECTION_OVER_HID
     if (argc == 2 && strcmp(argv[1], "--pairing") == 0) {
         pairing_user_intent();
         radio_timeout();
+        stale_outage_start();
         return 0;
     }
 #endif
